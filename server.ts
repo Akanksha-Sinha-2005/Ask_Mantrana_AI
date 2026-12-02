@@ -2201,18 +2201,20 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
   }): Promise<string> {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mantrana-video-'));
     try {
-      const width = options.aspectRatio === '9:16' ? 720 : 1280;
-      const height = options.aspectRatio === '9:16' ? 1280 : 720;
+      // Use 854x480 (16:9) / 480x854 (9:16) @ 20fps with ultrafast preset so software zoompan + libx264 finishes in ~1-2s even on constrained Cloud Run vCPUs
+      const width = options.aspectRatio === '9:16' ? 480 : 854;
+      const height = options.aspectRatio === '9:16' ? 854 : 480;
       const totalSeconds = options.duration === '10s' ? 10 : 5;
       const numFrames = options.frameBuffers.length;
-      const fps = 24;
-      const fadeDur = 0.55;
+      const fps = 20;
+      const fadeDur = 0.5;
       // Duration per clip so total video after (numFrames - 1) crossfades equals totalSeconds
       const clipSeconds =
         (totalSeconds + (numFrames - 1) * fadeDur) / Math.max(1, numFrames);
-      const framesPerClip = Math.max(24, Math.round(clipSeconds * fps));
+      const framesPerClip = Math.max(20, Math.round(clipSeconds * fps));
 
       const inputArgs: string[] = ['-y'];
+      const fastLoopInputArgs: string[] = ['-y'];
       const framePaths: string[] = [];
 
       for (let i = 0; i < numFrames; i++) {
@@ -2220,6 +2222,14 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
         fs.writeFileSync(framePath, options.frameBuffers[i]);
         framePaths.push(framePath);
         inputArgs.push('-i', framePath);
+        fastLoopInputArgs.push(
+          '-loop',
+          '1',
+          '-t',
+          clipSeconds.toFixed(2),
+          '-i',
+          framePath
+        );
       }
 
       const filterParts: string[] = [];
@@ -2227,13 +2237,13 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
         // Alternate smooth zoom-in and zoom-out with subtle pan for natural camera motion
         const zoomExpr =
           i % 2 === 0
-            ? `min(zoom+0.0016,1.14)`
-            : `max(1.14-0.0014*on,1.0)`;
+            ? `min(zoom+0.0018,1.12)`
+            : `max(1.12-0.0016*on,1.0)`;
         const xExpr =
           i % 3 === 0
-            ? `iw/2-(iw/zoom/2)+on*0.35`
+            ? `iw/2-(iw/zoom/2)+on*0.25`
             : i % 3 === 1
-              ? `iw/2-(iw/zoom/2)-on*0.35`
+              ? `iw/2-(iw/zoom/2)-on*0.25`
               : `iw/2-(iw/zoom/2)`;
         const yExpr = `ih/2-(ih/zoom/2)`;
 
@@ -2242,16 +2252,17 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
         );
       }
 
+      const xfadeFilterParts: string[] = [];
       if (numFrames === 1) {
-        filterParts.push(`[v0]format=yuv420p[outv]`);
+        xfadeFilterParts.push(`[v0]format=yuv420p[outv]`);
       } else {
         let prevLabel = 'v0';
         for (let i = 1; i < numFrames; i++) {
           const offset = Number((i * (clipSeconds - fadeDur)).toFixed(2));
           const nextLabel = i === numFrames - 1 ? 'outv' : `xf${i}`;
           const transitionType = i % 2 === 1 ? 'fade' : 'smoothleft';
-          filterParts.push(
-            `[${prevLabel}][v${i}]xfade=transition=${transitionType}:duration=${fadeDur}:offset=${Math.max(0.4, offset)}${
+          xfadeFilterParts.push(
+            `[${prevLabel}][v${i}]xfade=transition=${transitionType}:duration=${fadeDur}:offset=${Math.max(0.3, offset)}${
               i === numFrames - 1 ? ',format=yuv420p' : ''
             }[${nextLabel}]`
           );
@@ -2260,31 +2271,71 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
       }
 
       const outputPath = path.join(tmpDir, 'output.mp4');
+      const ffmpegBin = resolveFfmpegBinary();
+
       const ffmpegArgs = [
         ...inputArgs,
         '-filter_complex',
-        filterParts.join(';'),
+        [...filterParts, ...xfadeFilterParts].join(';'),
         '-map',
         '[outv]',
         '-c:v',
         'libx264',
         '-preset',
-        'veryfast',
+        'ultrafast',
+        '-tune',
+        'stillimage',
         '-crf',
-        '22',
+        '23',
         '-pix_fmt',
         'yuv420p',
         '-movflags',
         '+faststart',
+        '-threads',
+        '0',
         outputPath,
       ];
 
-      const ffmpegBin = resolveFfmpegBinary();
-      await withTimeout(
-        execFileAsync(ffmpegBin, ffmpegArgs, { maxBuffer: 25 * 1024 * 1024 }),
-        60000,
-        'ffmpegStitchMp4'
-      );
+      try {
+        await withTimeout(
+          execFileAsync(ffmpegBin, ffmpegArgs, { maxBuffer: 25 * 1024 * 1024 }),
+          150000,
+          'ffmpegStitchMp4'
+        );
+      } catch {
+        // Ultra-fast fallback pass without zoompan if CPU throttling delays zoompan
+        const fastScaleParts: string[] = [];
+        for (let i = 0; i < numFrames; i++) {
+          fastScaleParts.push(
+            `[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=${fps},format=yuv420p[v${i}]`
+          );
+        }
+        const fastArgs = [
+          ...fastLoopInputArgs,
+          '-filter_complex',
+          [...fastScaleParts, ...xfadeFilterParts].join(';'),
+          '-map',
+          '[outv]',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-crf',
+          '23',
+          '-pix_fmt',
+          'yuv420p',
+          '-movflags',
+          '+faststart',
+          '-threads',
+          '0',
+          outputPath,
+        ];
+        await withTimeout(
+          execFileAsync(ffmpegBin, fastArgs, { maxBuffer: 25 * 1024 * 1024 }),
+          90000,
+          'ffmpegFastStitchMp4'
+        );
+      }
 
       const mp4Buffer = fs.readFileSync(outputPath);
       if (mp4Buffer.length < 1024) {
@@ -2819,6 +2870,22 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
     }
   });
 
+  // Helper: Hold status request open briefly while a local job is actively rendering so Cloud Run keeps full CPU allocated to ffmpeg/fetch
+  async function waitForLocalJobProgress(
+    job: LocalVideoJob,
+    maxWaitMs = 3000
+  ): Promise<void> {
+    if (job.status !== 'in_progress') return;
+    const initialStep = job.stepCount;
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      if (job.status !== 'in_progress' || job.stepCount !== initialStep) {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+
   // Poll video generation operation status (supports Magic Hour projects, local ffmpeg jobs, and Gemini Interactions)
   app.get('/api/generate/video/status/:id', async (req, res) => {
     try {
@@ -2833,8 +2900,11 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
         if (meta?.fallbackJobId) {
           const fbJob = localVideoJobs.get(meta.fallbackJobId);
           if (fbJob) {
+            await waitForLocalJobProgress(fbJob, 3000);
             if (fbJob.status === 'failed') {
-              res.status(500).json({
+              res.status(200).json({
+                interactionId,
+                status: 'failed',
                 error: fbJob.error || 'Video generation failed.',
                 isPaidKeyError: false,
               });
@@ -2961,7 +3031,9 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
             typeof mhData.error === 'string'
               ? mhData.error
               : mhData.error?.message || `Magic Hour video job ${rawStatus}.`;
-          res.status(500).json({
+          res.status(200).json({
+            interactionId,
+            status: 'failed',
             error: errDetail,
             isPaidKeyError: false,
           });
@@ -2985,8 +3057,11 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
       // 2. Check local Pollinations + ffmpeg video job store
       const localJob = localVideoJobs.get(interactionId);
       if (localJob) {
+        await waitForLocalJobProgress(localJob, 3000);
         if (localJob.status === 'failed') {
-          res.status(500).json({
+          res.status(200).json({
+            interactionId: localJob.id,
+            status: 'failed',
             error: localJob.error || 'Video generation failed.',
             isPaidKeyError: false,
           });
@@ -3072,7 +3147,8 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
       });
     } catch (err) {
       const info = classifyGeminiError(err);
-      res.status(info.statusCode).json({
+      res.status(200).json({
+        status: 'failed',
         error: info.message,
         isPaidKeyError: false,
       });
