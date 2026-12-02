@@ -2591,7 +2591,7 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
     const endSeconds = options.duration === '10s' ? 10 : 5;
     const cleanPrompt = options.prompt.replace(/\s+/g, ' ').trim();
 
-    // 1. If a reference image is provided, try Magic Hour Image-to-Video first
+    // 1. If a reference image is provided, try Magic Hour Image-to-Video first (480p then 720p)
     if (options.referenceImage?.base64Data && options.referenceImage?.mimeType) {
       try {
         const uploadedFilePath = await uploadReferenceImageToMagicHour(
@@ -2600,34 +2600,36 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
           45000
         );
 
-        const i2vResp = await withTimeout(
-          fetch('https://api.magichour.ai/v1/image-to-video', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${magicHourKey}`,
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-            },
-            body: JSON.stringify({
-              name: `Mantrana AI Video - ${cleanPrompt.slice(0, 40)}`,
-              end_seconds: endSeconds,
-              resolution: '720p',
-              assets: {
-                image_file_path: uploadedFilePath,
+        for (const resTier of ['480p', '720p'] as const) {
+          const i2vResp = await withTimeout(
+            fetch('https://api.magichour.ai/v1/image-to-video', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${magicHourKey}`,
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
               },
-              style: {
-                prompt: cleanPrompt,
-              },
+              body: JSON.stringify({
+                name: `Mantrana AI Video - ${cleanPrompt.slice(0, 40)}`,
+                end_seconds: endSeconds,
+                resolution: resTier,
+                assets: {
+                  image_file_path: uploadedFilePath,
+                },
+                style: {
+                  prompt: cleanPrompt,
+                },
+              }),
             }),
-          }),
-          timeoutMs,
-          'magicHourImageToVideo'
-        );
+            timeoutMs,
+            `magicHourImageToVideo(${resTier})`
+          );
 
-        if (i2vResp.ok) {
-          const i2vData = (await i2vResp.json()) as { id?: string };
-          if (i2vData?.id) {
-            return { projectId: i2vData.id };
+          if (i2vResp.ok) {
+            const i2vData = (await i2vResp.json()) as { id?: string };
+            if (i2vData?.id) {
+              return { projectId: i2vData.id };
+            }
           }
         }
       } catch {
@@ -2640,49 +2642,54 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
       ? await describeReferenceImageWithGroq(options.referenceImage, cleanPrompt)
       : cleanPrompt;
 
-    const t2vResp = await withTimeout(
-      fetch('https://api.magichour.ai/v1/text-to-video', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${magicHourKey}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({
-          name: `Mantrana AI Video - ${cleanPrompt.slice(0, 40)}`,
-          end_seconds: endSeconds,
-          aspect_ratio: options.aspectRatio,
-          resolution: '720p',
-          style: {
-            prompt: effectivePrompt,
+    let lastMhErrMsg = 'Magic Hour API request failed.';
+    for (const resTier of ['480p', '720p'] as const) {
+      const t2vResp = await withTimeout(
+        fetch('https://api.magichour.ai/v1/text-to-video', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${magicHourKey}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
           },
+          body: JSON.stringify({
+            name: `Mantrana AI Video - ${cleanPrompt.slice(0, 40)}`,
+            end_seconds: endSeconds,
+            aspect_ratio: options.aspectRatio,
+            resolution: resTier,
+            style: {
+              prompt: effectivePrompt,
+            },
+          }),
         }),
-      }),
-      timeoutMs,
-      'magicHourTextToVideo'
-    );
+        timeoutMs,
+        `magicHourTextToVideo(${resTier})`
+      );
 
-    if (!t2vResp.ok) {
-      const errBody = await t2vResp.text().catch(() => '');
-      let errMsg = `Magic Hour API HTTP ${t2vResp.status}`;
-      try {
-        const parsedErr = JSON.parse(errBody);
-        if (parsedErr?.message) errMsg = `Magic Hour API: ${parsedErr.message}`;
-      } catch {
-        if (errBody) errMsg = `Magic Hour API HTTP ${t2vResp.status}: ${errBody.slice(0, 180)}`;
+      if (t2vResp.ok) {
+        const t2vData = (await t2vResp.json()) as { id?: string };
+        if (t2vData?.id) {
+          return { projectId: t2vData.id };
+        }
+      } else {
+        const errBody = await t2vResp.text().catch(() => '');
+        try {
+          const parsedErr = JSON.parse(errBody);
+          if (parsedErr?.message) {
+            lastMhErrMsg = `Magic Hour API: ${parsedErr.message}`;
+          }
+        } catch {
+          if (errBody) {
+            lastMhErrMsg = `Magic Hour API HTTP ${t2vResp.status}: ${errBody.slice(0, 180)}`;
+          }
+        }
       }
-      throw new Error(errMsg);
     }
 
-    const t2vData = (await t2vResp.json()) as { id?: string };
-    if (!t2vData?.id) {
-      throw new Error('Magic Hour API did not return a video project ID.');
-    }
-
-    return { projectId: t2vData.id };
+    throw new Error(lastMhErrMsg);
   }
 
-  // 4. Video Generation (Magic Hour API with MAGIC_HOUR_API_KEY and 120-180s timeout, with Paid Gemini & Local Pollinations+ffmpeg MP4 fallbacks)
+  // 4. Video Generation (Magic Hour API with MAGIC_HOUR_API_KEY and 120-180s timeout, with Local Pollinations+ffmpeg MP4 fallback)
   app.post('/api/generate/video/start', async (req, res) => {
     try {
       const {
@@ -2738,95 +2745,13 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
           return;
         } catch (mhStartErr) {
           console.warn(
-            'Magic Hour video creation encountered an issue, falling back to secondary video pipeline:',
+            'Magic Hour video creation encountered an issue, falling back to local Pollinations + ffmpeg MP4 pipeline:',
             mhStartErr instanceof Error ? mhStartErr.message : mhStartErr
           );
         }
       }
 
-      // 2. Secondary Video Engine: Paid Gemini Omni Flash if configured
-      const ai = getOptionalAiClient(VIDEO_TIMEOUT_MS);
-      if (ai && !isPaidModelsInCooldown()) {
-        try {
-          const inputPayload =
-            referenceImage?.base64Data && referenceImage?.mimeType
-              ? [
-                  {
-                    type: 'image' as const,
-                    mime_type: referenceImage.mimeType,
-                    data: referenceImage.base64Data,
-                  },
-                  {
-                    type: 'text' as const,
-                    text: prompt.trim(),
-                  },
-                ]
-              : prompt.trim();
-
-          const interaction = await withTimeout(
-            ai.interactions.create(
-              {
-                model: 'gemini-omni-1.1-flash',
-                input: inputPayload as string,
-                background: true,
-                store: true,
-                stream: false,
-                response_format: {
-                  type: 'video',
-                  aspect_ratio: validAspectRatio,
-                  duration: validDuration,
-                  resolution: '720p',
-                },
-              } as unknown as Parameters<typeof ai.interactions.create>[0],
-              { timeout: VIDEO_TIMEOUT_MS }
-            ),
-            VIDEO_TIMEOUT_MS,
-            'gemini-omni-1.1-flash'
-          );
-
-          const interObj = interaction as unknown as {
-            id: string;
-            status?: string;
-            output_video?: { data?: string; uri?: string; mime_type?: string };
-            steps?: Array<{
-              type?: string;
-              content?: Array<{ type?: string; data?: string; uri?: string; mime_type?: string }>;
-            }>;
-          };
-
-          let videoBase64 = interObj.output_video?.data || '';
-          let videoUri = interObj.output_video?.uri || '';
-          let mimeType = interObj.output_video?.mime_type || 'video/mp4';
-
-          if (!videoBase64 && !videoUri && Array.isArray(interObj.steps)) {
-            for (const step of interObj.steps) {
-              if (step.type === 'model_output' && Array.isArray(step.content)) {
-                const vid = step.content.find((c) => c.type === 'video');
-                if (vid) {
-                  videoBase64 = vid.data || '';
-                  videoUri = vid.uri || '';
-                  mimeType = vid.mime_type || 'video/mp4';
-                }
-              }
-            }
-          }
-
-          res.json({
-            interactionId: interObj.id,
-            status: videoBase64 || videoUri ? 'completed' : interObj.status || 'in_progress',
-            videoBase64: videoBase64 || undefined,
-            videoUri: videoUri || undefined,
-            mimeType,
-            aspectRatio: validAspectRatio,
-            duration: validDuration,
-          });
-          return;
-        } catch {
-          markPaidModelsUnavailable();
-        }
-      }
-
-      // 3. Tertiary Fallback: Local Pollinations + ffmpeg multi-frame MP4 pipeline (150s timeout)
+      // 2. Fallback: Local Pollinations + ffmpeg multi-frame MP4 pipeline (150s timeout)
       const jobId = `ffmpeg-video-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const job: LocalVideoJob = {
         id: jobId,

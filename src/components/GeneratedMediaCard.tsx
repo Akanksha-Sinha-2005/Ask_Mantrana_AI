@@ -48,13 +48,13 @@ export const GeneratedMediaCard: React.FC<GeneratedMediaCardProps> = ({
             </div>
             <div>
               <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Generating video with Omni Flash (gemini-omni-1.1-flash)…
+                Generating AI video…
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 {videoProgress.latestNote ||
                   (videoProgress.status === 'starting'
-                    ? 'Submitting video generation job via Gemini Interactions API'
-                    : `Polling asynchronous video operation · ${videoProgress.stepCount} step(s) processed`)}
+                    ? 'Submitting video generation job…'
+                    : `Rendering video frames · ${videoProgress.stepCount} step(s) processed`)}
               </p>
             </div>
           </div>
