@@ -8,12 +8,39 @@ import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
+import ffmpegStatic from 'ffmpeg-static';
 import { GoogleGenAI, Modality, GenerateContentResponse, ThinkingLevel } from '@google/genai';
 
 const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+function resolveFfmpegBinary(): string {
+  const candidates = [
+    typeof ffmpegStatic === 'string' ? ffmpegStatic : '',
+    path.join(__dirname, 'node_modules', 'ffmpeg-static', 'ffmpeg'),
+    '/usr/bin/ffmpeg',
+    '/usr/local/bin/ffmpeg',
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        try {
+          fs.chmodSync(candidate, 0o755);
+        } catch {
+          // Ignore chmod errors on read-only filesystems
+        }
+        return candidate;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return 'ffmpeg';
+}
 
 // Fault-tolerant reader for optional git-ignored `apiKey.config.ts` file.
 const apiKeyConfigPath = path.join(__dirname, 'apiKey.config.ts');
@@ -2252,8 +2279,9 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
         outputPath,
       ];
 
+      const ffmpegBin = resolveFfmpegBinary();
       await withTimeout(
-        execFileAsync('ffmpeg', ffmpegArgs, { maxBuffer: 25 * 1024 * 1024 }),
+        execFileAsync(ffmpegBin, ffmpegArgs, { maxBuffer: 25 * 1024 * 1024 }),
         60000,
         'ffmpegStitchMp4'
       );
