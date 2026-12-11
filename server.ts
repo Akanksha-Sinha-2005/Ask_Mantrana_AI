@@ -5,42 +5,11 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import { fileURLToPath } from 'url';
-import ffmpegStatic from 'ffmpeg-static';
 import { GoogleGenAI, Modality, GenerateContentResponse, ThinkingLevel } from '@google/genai';
-
-const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-function resolveFfmpegBinary(): string {
-  const candidates = [
-    typeof ffmpegStatic === 'string' ? ffmpegStatic : '',
-    path.join(__dirname, 'node_modules', 'ffmpeg-static', 'ffmpeg'),
-    '/usr/bin/ffmpeg',
-    '/usr/local/bin/ffmpeg',
-  ].filter(Boolean);
-
-  for (const candidate of candidates) {
-    try {
-      if (fs.existsSync(candidate)) {
-        try {
-          fs.chmodSync(candidate, 0o755);
-        } catch {
-          // Ignore chmod errors on read-only filesystems
-        }
-        return candidate;
-      }
-    } catch {
-      // Try next candidate
-    }
-  }
-
-  return 'ffmpeg';
-}
 
 // Fault-tolerant reader for optional git-ignored `apiKey.config.ts` file.
 const apiKeyConfigPath = path.join(__dirname, 'apiKey.config.ts');
@@ -2134,13 +2103,14 @@ async function startServer() {
     );
   }
 
-  // Local Video Job Store for Pollinations + ffmpeg multi-frame MP4 pipeline
-  interface LocalVideoJob {
+  // Real Continuous-Motion Text-to-Video & Image-to-Video Job Store (Hugging Face HF_TOKEN)
+  interface HfVideoJob {
     id: string;
     status: 'in_progress' | 'completed' | 'failed';
     stepCount: number;
     latestNote: string;
     videoBase64?: string;
+    modelUsed?: string;
     mimeType: string;
     aspectRatio: '16:9' | '9:16';
     duration: '5s' | '10s';
@@ -2148,291 +2118,452 @@ async function startServer() {
     createdAt: number;
   }
 
-  const localVideoJobs = new Map<string, LocalVideoJob>();
+  const hfVideoJobs = new Map<string, HfVideoJob>();
 
-  async function buildSceneKeyframePrompts(
-    basePrompt: string,
-    frameCount = 4
-  ): Promise<string[]> {
-    const groqKey = resolveGroqApiKey();
-    const cleaned = basePrompt.replace(/\s+/g, ' ').trim();
+  function enhanceSingleShotVideoPrompt(rawPrompt: string): string {
+    const cleaned = rawPrompt.replace(/\s+/g, ' ').trim();
+    const lower = cleaned.toLowerCase();
+    const hasMotionCue =
+      lower.includes('continuous') ||
+      lower.includes('single shot') ||
+      lower.includes('single-shot') ||
+      lower.includes('tracking camera') ||
+      lower.includes('smooth motion');
+    if (hasMotionCue) return cleaned;
+    return `${cleaned}. Smooth continuous single-shot motion, natural fluid action, realistic lighting and physics, no scene cuts.`;
+  }
 
-    if (groqKey) {
+  async function uploadImageToGradioSpace(
+    spaceBaseUrl: string,
+    hfToken: string,
+    referenceImage: { base64Data: string; mimeType: string }
+  ): Promise<{ path: string; orig_name: string; mime_type: string; meta: { _type: string } }> {
+    const ext = referenceImage.mimeType.includes('png')
+      ? 'png'
+      : referenceImage.mimeType.includes('webp')
+        ? 'webp'
+        : 'jpg';
+    const fileName = `reference.${ext}`;
+    const imgBuf = Buffer.from(referenceImage.base64Data, 'base64');
+    const blob = new Blob([imgBuf], { type: referenceImage.mimeType || 'image/jpeg' });
+    const form = new FormData();
+    form.append('files', blob, fileName);
+
+    const headers: Record<string, string> = {};
+    if (hfToken) {
+      headers.Authorization = `Bearer ${hfToken}`;
+    }
+
+    const uploadResp = await withTimeout(
+      fetch(`${spaceBaseUrl}/gradio_api/upload`, {
+        method: 'POST',
+        headers,
+        body: form,
+      }),
+      30000,
+      `hfVideoUpload:${spaceBaseUrl}`
+    );
+
+    if (!uploadResp.ok) {
+      const errText = await uploadResp.text().catch(() => '');
+      throw new Error(`Gradio image upload HTTP ${uploadResp.status}: ${errText.slice(0, 150)}`);
+    }
+
+    const uploadedPaths = (await uploadResp.json()) as unknown;
+    const uploadedPath = Array.isArray(uploadedPaths) ? uploadedPaths[0] : '';
+    if (typeof uploadedPath !== 'string' || !uploadedPath) {
+      throw new Error('Gradio image upload did not return a valid server file path.');
+    }
+
+    return {
+      path: uploadedPath,
+      orig_name: fileName,
+      mime_type: referenceImage.mimeType || 'image/jpeg',
+      meta: { _type: 'gradio.FileData' },
+    };
+  }
+
+  async function callGradioVideoSpace(options: {
+    spaceBaseUrl: string;
+    apiEndpoint: string;
+    dataPayload: unknown[];
+    modelLabel: string;
+    hfToken: string;
+    timeoutMs: number;
+    onProgress?: (note: string) => void;
+  }): Promise<{ videoBase64: string; mimeType: string; modelUsed: string }> {
+    const authHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (options.hfToken) {
+      authHeaders.Authorization = `Bearer ${options.hfToken}`;
+    }
+
+    const startResp = await withTimeout(
+      fetch(`${options.spaceBaseUrl}/gradio_api/call/${options.apiEndpoint}`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ data: options.dataPayload }),
+      }),
+      30000,
+      `${options.modelLabel}:init`
+    );
+
+    if (!startResp.ok) {
+      const errBody = await startResp.text().catch(() => '');
+      throw new Error(`${options.modelLabel} HTTP ${startResp.status}: ${errBody.slice(0, 180)}`);
+    }
+
+    const startJson = (await startResp.json()) as { event_id?: string };
+    const eventId = startJson?.event_id;
+    if (!eventId) {
+      throw new Error(`${options.modelLabel} did not return a valid event_id.`);
+    }
+
+    options.onProgress?.(`Rendering single-shot continuous-motion video via ${options.modelLabel}...`);
+
+    const streamResp = await withTimeout(
+      fetch(`${options.spaceBaseUrl}/gradio_api/call/${options.apiEndpoint}/${eventId}`, {
+        method: 'GET',
+        headers: options.hfToken ? { Authorization: `Bearer ${options.hfToken}` } : {},
+      }),
+      options.timeoutMs,
+      `${options.modelLabel}:stream`
+    );
+
+    if (!streamResp.ok) {
+      throw new Error(`${options.modelLabel} stream HTTP ${streamResp.status}`);
+    }
+
+    const sseText = await withTimeout(
+      streamResp.text(),
+      options.timeoutMs,
+      `${options.modelLabel}:sseRead`
+    );
+
+    if (sseText.includes('event: error')) {
+      const errLine = sseText
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => l.startsWith('data:') && l !== 'data: null');
+      throw new Error(
+        `${options.modelLabel} generation error${errLine ? `: ${errLine.slice(0, 180)}` : '.'}`
+      );
+    }
+
+    const dataLines = sseText
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('data:'));
+
+    const extractVideoUrl = (val: unknown): string => {
+      if (!val) return '';
+      if (typeof val === 'string') {
+        if (val.startsWith('http')) return val;
+        if (val.endsWith('.mp4') || val.endsWith('.webm')) {
+          return `${options.spaceBaseUrl}/gradio_api/file=${val}`;
+        }
+        return '';
+      }
+      if (typeof val === 'object') {
+        const obj = val as Record<string, unknown>;
+        if (typeof obj.url === 'string' && obj.url.startsWith('http')) {
+          return obj.url;
+        }
+        if (typeof obj.path === 'string' && obj.path) {
+          return `${options.spaceBaseUrl}/gradio_api/file=${obj.path}`;
+        }
+        if (obj.video) {
+          return extractVideoUrl(obj.video);
+        }
+      }
+      return '';
+    };
+
+    let videoFileUrl = '';
+    for (let i = dataLines.length - 1; i >= 0; i--) {
+      const rawJson = dataLines[i].replace(/^data:\s*/, '').trim();
+      if (!rawJson || rawJson === 'null') continue;
       try {
-        const raw = await withTimeout(
-          generateGroqText(
-            groqKey,
-            `Create ${frameCount} sequential cinematic keyframe image prompts for a video about: "${cleaned}".
-Each keyframe should depict the same consistent subject, lighting, and visual style, progressing smoothly across ${frameCount} shots (Shot 1: establishing view, Shot 2: dynamic action/movement, Shot 3: closer angle/detail, Shot 4: dramatic culminating shot).
-Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.`,
-            'You are a cinematic storyboard director. Output only a raw JSON array of strings.'
-          ),
-          12000,
-          'groqVideoStoryboard'
-        );
-        const jsonMatch = raw.match(/\[[\s\S]*\]/);
-        if (jsonMatch) {
-          const parsed = JSON.parse(jsonMatch[0]);
-          if (
-            Array.isArray(parsed) &&
-            parsed.length >= 3 &&
-            parsed.every((p) => typeof p === 'string' && p.trim().length > 5)
-          ) {
-            return parsed.slice(0, frameCount).map((p: string) => p.trim());
+        const parsed = JSON.parse(rawJson);
+        const candidates = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of candidates) {
+          const found = extractVideoUrl(item);
+          if (found) {
+            videoFileUrl = found;
+            break;
           }
         }
+        if (videoFileUrl) break;
       } catch {
-        // Fallback to deterministic cinematic shot variations below
+        // continue parsing SSE lines
       }
     }
 
-    return [
-      `${cleaned}, cinematic establishing wide shot, ultra detailed, photorealistic, 8k lighting`,
-      `${cleaned}, dynamic mid-shot motion angle, atmospheric lighting, photorealistic, high detail`,
-      `${cleaned}, closer tracking camera perspective, rich textures, dramatic depth of field`,
-      `${cleaned}, epic culminating cinematic frame, golden volumetric light, masterpiece`,
-    ].slice(0, frameCount);
-  }
-
-  async function stitchImagesToMp4WithFfmpeg(options: {
-    frameBuffers: Buffer[];
-    aspectRatio: '16:9' | '9:16';
-    duration: '5s' | '10s';
-  }): Promise<string> {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mantrana-video-'));
-    try {
-      // Use 854x480 (16:9) / 480x854 (9:16) @ 20fps with ultrafast preset so software zoompan + libx264 finishes in ~1-2s even on constrained Cloud Run vCPUs
-      const width = options.aspectRatio === '9:16' ? 480 : 854;
-      const height = options.aspectRatio === '9:16' ? 854 : 480;
-      const totalSeconds = options.duration === '10s' ? 10 : 5;
-      const numFrames = options.frameBuffers.length;
-      const fps = 20;
-      const fadeDur = 0.5;
-      // Duration per clip so total video after (numFrames - 1) crossfades equals totalSeconds
-      const clipSeconds =
-        (totalSeconds + (numFrames - 1) * fadeDur) / Math.max(1, numFrames);
-      const framesPerClip = Math.max(20, Math.round(clipSeconds * fps));
-
-      const inputArgs: string[] = ['-y'];
-      const fastLoopInputArgs: string[] = ['-y'];
-      const framePaths: string[] = [];
-
-      for (let i = 0; i < numFrames; i++) {
-        const framePath = path.join(tmpDir, `frame_${i}.jpg`);
-        fs.writeFileSync(framePath, options.frameBuffers[i]);
-        framePaths.push(framePath);
-        inputArgs.push('-i', framePath);
-        fastLoopInputArgs.push(
-          '-loop',
-          '1',
-          '-t',
-          clipSeconds.toFixed(2),
-          '-i',
-          framePath
-        );
-      }
-
-      const filterParts: string[] = [];
-      for (let i = 0; i < numFrames; i++) {
-        // Alternate smooth zoom-in and zoom-out with subtle pan for natural camera motion
-        const zoomExpr =
-          i % 2 === 0
-            ? `min(zoom+0.0018,1.12)`
-            : `max(1.12-0.0016*on,1.0)`;
-        const xExpr =
-          i % 3 === 0
-            ? `iw/2-(iw/zoom/2)+on*0.25`
-            : i % 3 === 1
-              ? `iw/2-(iw/zoom/2)-on*0.25`
-              : `iw/2-(iw/zoom/2)`;
-        const yExpr = `ih/2-(ih/zoom/2)`;
-
-        filterParts.push(
-          `[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,zoompan=z='${zoomExpr}':x='${xExpr}':y='${yExpr}':d=${framesPerClip}:s=${width}x${height}:fps=${fps},format=yuv420p[v${i}]`
-        );
-      }
-
-      const xfadeFilterParts: string[] = [];
-      if (numFrames === 1) {
-        xfadeFilterParts.push(`[v0]format=yuv420p[outv]`);
-      } else {
-        let prevLabel = 'v0';
-        for (let i = 1; i < numFrames; i++) {
-          const offset = Number((i * (clipSeconds - fadeDur)).toFixed(2));
-          const nextLabel = i === numFrames - 1 ? 'outv' : `xf${i}`;
-          const transitionType = i % 2 === 1 ? 'fade' : 'smoothleft';
-          xfadeFilterParts.push(
-            `[${prevLabel}][v${i}]xfade=transition=${transitionType}:duration=${fadeDur}:offset=${Math.max(0.3, offset)}${
-              i === numFrames - 1 ? ',format=yuv420p' : ''
-            }[${nextLabel}]`
-          );
-          prevLabel = nextLabel;
-        }
-      }
-
-      const outputPath = path.join(tmpDir, 'output.mp4');
-      const ffmpegBin = resolveFfmpegBinary();
-
-      const ffmpegArgs = [
-        ...inputArgs,
-        '-filter_complex',
-        [...filterParts, ...xfadeFilterParts].join(';'),
-        '-map',
-        '[outv]',
-        '-c:v',
-        'libx264',
-        '-preset',
-        'ultrafast',
-        '-tune',
-        'stillimage',
-        '-crf',
-        '23',
-        '-pix_fmt',
-        'yuv420p',
-        '-movflags',
-        '+faststart',
-        '-threads',
-        '0',
-        outputPath,
-      ];
-
-      try {
-        await withTimeout(
-          execFileAsync(ffmpegBin, ffmpegArgs, { maxBuffer: 25 * 1024 * 1024 }),
-          150000,
-          'ffmpegStitchMp4'
-        );
-      } catch {
-        // Ultra-fast fallback pass without zoompan if CPU throttling delays zoompan
-        const fastScaleParts: string[] = [];
-        for (let i = 0; i < numFrames; i++) {
-          fastScaleParts.push(
-            `[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=${fps},format=yuv420p[v${i}]`
-          );
-        }
-        const fastArgs = [
-          ...fastLoopInputArgs,
-          '-filter_complex',
-          [...fastScaleParts, ...xfadeFilterParts].join(';'),
-          '-map',
-          '[outv]',
-          '-c:v',
-          'libx264',
-          '-preset',
-          'ultrafast',
-          '-crf',
-          '23',
-          '-pix_fmt',
-          'yuv420p',
-          '-movflags',
-          '+faststart',
-          '-threads',
-          '0',
-          outputPath,
-        ];
-        await withTimeout(
-          execFileAsync(ffmpegBin, fastArgs, { maxBuffer: 25 * 1024 * 1024 }),
-          90000,
-          'ffmpegFastStitchMp4'
-        );
-      }
-
-      const mp4Buffer = fs.readFileSync(outputPath);
-      if (mp4Buffer.length < 1024) {
-        throw new Error('ffmpeg generated an empty MP4 output file.');
-      }
-      return mp4Buffer.toString('base64');
-    } finally {
-      try {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-      } catch {
-        // Ignore cleanup errors
-      }
+    if (!videoFileUrl) {
+      throw new Error(`${options.modelLabel} finished without returning a video file URL.`);
     }
+
+    options.onProgress?.(`Downloading rendered MP4 from ${options.modelLabel}...`);
+
+    const videoResp = await withTimeout(
+      fetch(videoFileUrl, {
+        headers: options.hfToken ? { Authorization: `Bearer ${options.hfToken}` } : {},
+      }),
+      60000,
+      `${options.modelLabel}:download`
+    );
+
+    if (!videoResp.ok) {
+      throw new Error(`${options.modelLabel} MP4 download failed with HTTP ${videoResp.status}`);
+    }
+
+    const ctHeader = (videoResp.headers.get('content-type') || 'video/mp4').split(';')[0].trim();
+    const mimeType = ctHeader.startsWith('video/') ? ctHeader : 'video/mp4';
+    const videoBuf = Buffer.from(await videoResp.arrayBuffer());
+    if (videoBuf.length < 4096) {
+      throw new Error(`${options.modelLabel} returned an empty or invalid MP4 file.`);
+    }
+
+    return {
+      videoBase64: videoBuf.toString('base64'),
+      mimeType,
+      modelUsed: options.modelLabel,
+    };
   }
 
-  async function executeLocalPollinationsFfmpegVideoJob(
-    job: LocalVideoJob,
+  async function executeHuggingFaceTextToVideoJob(
+    job: HfVideoJob,
     rawPrompt: string,
     referenceImage?: { base64Data: string; mimeType: string }
   ): Promise<void> {
     try {
-      job.stepCount = 1;
-      job.latestNote = 'Planning 4 cinematic keyframes for video scene...';
+      const hfToken = resolveHfToken();
+      if (!hfToken) {
+        throw new Error('HF_TOKEN is not configured for Hugging Face video generation.');
+      }
 
-      const enrichedPrompt = await describeReferenceImageWithGroq(
-        referenceImage,
-        rawPrompt
-      );
-      const framePrompts = await buildSceneKeyframePrompts(enrichedPrompt, 4);
+      const motionPrompt = enhanceSingleShotVideoPrompt(rawPrompt);
+      const isPortrait = job.aspectRatio === '9:16';
+      const durationSeconds = job.duration === '10s' ? 6 : 4;
+      const randomSeed = Math.floor(Math.random() * 1000000);
+      const negativePrompt =
+        'slideshow, still image, static frame, scene cuts, jump cuts, worst quality, inconsistent motion, blurry, jittery, distorted, watermark';
 
-      job.stepCount = 2;
-      job.latestNote = 'Generating 4 HD raster keyframes via Pollinations Flux...';
+      const attempts: Array<{
+        label: string;
+        run: () => Promise<{ videoBase64: string; mimeType: string; modelUsed: string }>;
+      }> = [
+        // 1. Primary: Hugging Face Lightricks LTX-2.3 (real continuous-motion Text-to-Video & Image-to-Video with audio)
+        {
+          label: 'Hugging Face LTX-2.3',
+          run: async () => {
+            const spaceBaseUrl = 'https://lightricks-ltx-2-3.hf.space';
+            let uploadedImage: unknown = null;
+            if (referenceImage?.base64Data && referenceImage?.mimeType) {
+              try {
+                uploadedImage = await uploadImageToGradioSpace(spaceBaseUrl, hfToken, referenceImage);
+              } catch {
+                uploadedImage = null;
+              }
+            }
+            const width = isPortrait ? 512 : 768;
+            const height = isPortrait ? 768 : 512;
+            return callGradioVideoSpace({
+              spaceBaseUrl,
+              apiEndpoint: 'generate_video',
+              dataPayload: [
+                uploadedImage,
+                motionPrompt,
+                durationSeconds,
+                false,
+                randomSeed,
+                true,
+                height,
+                width,
+              ],
+              modelLabel: 'huggingface/Lightricks-LTX-2.3',
+              hfToken,
+              timeoutMs: 140000,
+              onProgress: (note) => {
+                job.stepCount = Math.max(job.stepCount, 2);
+                job.latestNote = note;
+              },
+            });
+          },
+        },
+        // 2. Secondary: Hugging Face Lightricks LTX-Video-Distilled (fast continuous-motion Text-to-Video & Image-to-Video)
+        {
+          label: 'Hugging Face LTX-Video Distilled',
+          run: async () => {
+            const spaceBaseUrl = 'https://lightricks-ltx-video-distilled.hf.space';
+            let uploadedImage: unknown = null;
+            let endpoint = 'text_to_video';
+            let mode = 'text-to-video';
+            if (referenceImage?.base64Data && referenceImage?.mimeType) {
+              try {
+                uploadedImage = await uploadImageToGradioSpace(spaceBaseUrl, hfToken, referenceImage);
+                endpoint = 'image_to_video';
+                mode = 'image-to-video';
+              } catch {
+                uploadedImage = null;
+              }
+            }
+            const width = isPortrait ? 512 : 704;
+            const height = isPortrait ? 704 : 512;
+            return callGradioVideoSpace({
+              spaceBaseUrl,
+              apiEndpoint: endpoint,
+              dataPayload: [
+                motionPrompt,
+                negativePrompt,
+                uploadedImage,
+                null,
+                height,
+                width,
+                mode,
+                Math.min(6, durationSeconds),
+                9,
+                randomSeed,
+                true,
+                1,
+                true,
+              ],
+              modelLabel: 'huggingface/Lightricks-LTX-Video-Distilled',
+              hfToken,
+              timeoutMs: 120000,
+              onProgress: (note) => {
+                job.stepCount = Math.max(job.stepCount, 3);
+                job.latestNote = note;
+              },
+            });
+          },
+        },
+        // 3. Tertiary: Hugging Face LTX-2 Turbo (continuous-motion Text-to-Video & Image-to-Video)
+        {
+          label: 'Hugging Face LTX-2 Turbo',
+          run: async () => {
+            const spaceBaseUrl = 'https://alexnasa-ltx-2-turbo.hf.space';
+            let uploadedImage: unknown = null;
+            let generationMode = 'Text-to-Video';
+            if (referenceImage?.base64Data && referenceImage?.mimeType) {
+              try {
+                uploadedImage = await uploadImageToGradioSpace(spaceBaseUrl, hfToken, referenceImage);
+                generationMode = 'Image-to-Video';
+              } catch {
+                uploadedImage = null;
+              }
+            }
+            const width = isPortrait ? 512 : 768;
+            const height = isPortrait ? 768 : 512;
+            return callGradioVideoSpace({
+              spaceBaseUrl,
+              apiEndpoint: 'generate_video',
+              dataPayload: [
+                uploadedImage,
+                null,
+                motionPrompt,
+                null,
+                generationMode,
+                false,
+                randomSeed,
+                true,
+                height,
+                width,
+                'No LoRA',
+                null,
+              ],
+              modelLabel: 'huggingface/LTX-2-Turbo',
+              hfToken,
+              timeoutMs: 120000,
+              onProgress: (note) => {
+                job.stepCount = Math.max(job.stepCount, 4);
+                job.latestNote = note;
+              },
+            });
+          },
+        },
+        // 4. Quaternary: Hugging Face Inference Providers Router (Wan 2.2 5B, if account has inference credits)
+        {
+          label: 'Hugging Face Router Wan-2.2',
+          run: async () => {
+            const resp = await withTimeout(
+              fetch('https://router.huggingface.co/fal-ai/fal-ai/wan/v2.2-5b/text-to-video', {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${hfToken}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  prompt: motionPrompt,
+                  aspect_ratio: job.aspectRatio,
+                }),
+              }),
+              120000,
+              'hf-router/wan-2.2-t2v'
+            );
+            if (!resp.ok) {
+              const errText = await resp.text().catch(() => '');
+              throw new Error(`HF Router HTTP ${resp.status}: ${errText.slice(0, 180)}`);
+            }
+            const ct = (resp.headers.get('content-type') || 'video/mp4').split(';')[0].trim();
+            if (ct.includes('application/json')) {
+              const data = (await resp.json()) as { video?: { url?: string }; url?: string; error?: string };
+              const vidUrl = data?.video?.url || data?.url;
+              if (!vidUrl) {
+                throw new Error(data?.error || 'HF Router JSON did not include a video URL.');
+              }
+              const dl = await withTimeout(fetch(vidUrl), 60000, 'hf-router/wan-download');
+              const buf = Buffer.from(await dl.arrayBuffer());
+              return {
+                videoBase64: buf.toString('base64'),
+                mimeType: 'video/mp4',
+                modelUsed: 'huggingface/Wan2.2-TI2V-5B-router',
+              };
+            }
+            const buf = Buffer.from(await resp.arrayBuffer());
+            return {
+              videoBase64: buf.toString('base64'),
+              mimeType: ct.startsWith('video/') ? ct : 'video/mp4',
+              modelUsed: 'huggingface/Wan2.2-TI2V-5B-router',
+            };
+          },
+        },
+      ];
 
-      const baseSeed = Math.floor(10000 + Math.random() * 800000);
-      const imageSize: '1K' = '1K';
-      const frameBuffers: Buffer[] = [];
-
-      // Fetch keyframes with bounded concurrency (2 at a time) for reliability
-      for (let batchStart = 0; batchStart < framePrompts.length; batchStart += 2) {
-        const slice = framePrompts.slice(batchStart, batchStart + 2);
-        const results = await Promise.allSettled(
-          slice.map((fp, idx) =>
-            generatePollinationsRasterImage({
-              prompt: fp,
-              aspectRatio: job.aspectRatio,
-              imageSize,
-              seed: baseSeed + batchStart + idx,
-              timeoutMs: 55000,
-            })
-          )
-        );
-
-        for (const r of results) {
-          if (r.status === 'fulfilled' && r.value.imageBase64) {
-            frameBuffers.push(Buffer.from(r.value.imageBase64, 'base64'));
-          }
+      let lastErr: unknown = null;
+      for (let idx = 0; idx < attempts.length; idx++) {
+        const attempt = attempts[idx];
+        try {
+          job.stepCount = idx + 1;
+          job.latestNote = `Submitting single-shot video request to ${attempt.label}...`;
+          const result = await attempt.run();
+          job.videoBase64 = result.videoBase64;
+          job.mimeType = result.mimeType || 'video/mp4';
+          job.modelUsed = result.modelUsed;
+          job.stepCount = 5;
+          job.latestNote = `Completed continuous-motion AI video via ${attempt.label}.`;
+          job.status = 'completed';
+          return;
+        } catch (err) {
+          lastErr = err;
+          console.warn(
+            `${attempt.label} video generation attempt failed, trying next Hugging Face model:`,
+            err instanceof Error ? err.message : err
+          );
         }
-        job.stepCount = 2 + Math.min(2, frameBuffers.length);
-        job.latestNote = `Rendered ${frameBuffers.length} of ${framePrompts.length} raster frames...`;
       }
 
-      // If any frame failed, ensure we have at least 3 frames (or include referenceImage if provided)
-      if (
-        frameBuffers.length === 0 &&
-        referenceImage?.base64Data
-      ) {
-        frameBuffers.push(Buffer.from(referenceImage.base64Data, 'base64'));
-      }
-
-      if (frameBuffers.length === 0) {
-        throw new Error('Could not generate raster keyframes from Pollinations API.');
-      }
-
-      while (frameBuffers.length < 3) {
-        frameBuffers.push(frameBuffers[frameBuffers.length - 1]);
-      }
-
-      job.stepCount = 5;
-      job.latestNote = 'Stitching raster keyframes into MP4 video with smooth zoom/pan transitions via ffmpeg...';
-
-      const mp4Base64 = await stitchImagesToMp4WithFfmpeg({
-        frameBuffers,
-        aspectRatio: job.aspectRatio,
-        duration: job.duration,
-      });
-
-      job.videoBase64 = mp4Base64;
-      job.mimeType = 'video/mp4';
-      job.stepCount = 6;
-      job.latestNote = 'Completed MP4 video rendering.';
-      job.status = 'completed';
+      throw (
+        lastErr ||
+        new Error('All Hugging Face text-to-video models are currently busy. Please click Retry.')
+      );
     } catch (err) {
       job.status = 'failed';
       job.error =
         err instanceof Error
           ? err.message
-          : 'Failed to generate MP4 video with Pollinations and ffmpeg.';
+          : 'Hugging Face continuous-motion video generation failed.';
     }
   }
 
@@ -2768,7 +2899,7 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
     throw new Error(lastMhErrMsg);
   }
 
-  // 4. Video Generation (Magic Hour API with MAGIC_HOUR_API_KEY and 120-180s timeout, with Local Pollinations+ffmpeg MP4 fallback)
+  // 4. Real Continuous-Motion Text-to-Video & Image-to-Video Generation via Hugging Face (HF_TOKEN, 180s timeout)
   app.post('/api/generate/video/start', async (req, res) => {
     try {
       const {
@@ -2788,70 +2919,31 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
         return;
       }
 
-      const VIDEO_TIMEOUT_MS = 150000; // 150 seconds (120-180s range)
+      const VIDEO_TIMEOUT_MS = 180000; // 180 seconds for real GPU text-to-video diffusion
       const validAspectRatio: '16:9' | '9:16' = aspectRatio === '9:16' ? '9:16' : '16:9';
       const validDuration: '5s' | '10s' = duration === '10s' ? '10s' : '5s';
 
-      // 1. Primary Video Generation via Magic Hour API (MAGIC_HOUR_API_KEY)
-      const magicHourKey = resolveMagicHourApiKey();
-      if (magicHourKey) {
-        try {
-          const { projectId } = await startMagicHourVideoProject({
-            prompt: prompt.trim(),
-            aspectRatio: validAspectRatio,
-            duration: validDuration,
-            referenceImage,
-            timeoutMs: VIDEO_TIMEOUT_MS,
-          });
-
-          const interactionId = `magichour:${projectId}`;
-          magicHourJobMetaMap.set(interactionId, {
-            projectId,
-            prompt: prompt.trim(),
-            aspectRatio: validAspectRatio,
-            duration: validDuration,
-            referenceImage,
-            pollCount: 0,
-          });
-
-          res.json({
-            interactionId,
-            status: 'in_progress',
-            mimeType: 'video/mp4',
-            aspectRatio: validAspectRatio,
-            duration: validDuration,
-          });
-          return;
-        } catch (mhStartErr) {
-          console.warn(
-            'Magic Hour video creation encountered an issue, falling back to local Pollinations + ffmpeg MP4 pipeline:',
-            mhStartErr instanceof Error ? mhStartErr.message : mhStartErr
-          );
-        }
-      }
-
-      // 2. Fallback: Local Pollinations + ffmpeg multi-frame MP4 pipeline (150s timeout)
-      const jobId = `ffmpeg-video-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const job: LocalVideoJob = {
+      const jobId = `hf-video-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const job: HfVideoJob = {
         id: jobId,
         status: 'in_progress',
         stepCount: 1,
-        latestNote: 'Generating 4 raster keyframes via Pollinations & stitching MP4 with ffmpeg...',
+        latestNote: 'Submitting single-shot video request to Hugging Face LTX-2.3...',
         mimeType: 'video/mp4',
         aspectRatio: validAspectRatio,
         duration: validDuration,
         createdAt: Date.now(),
       };
-      localVideoJobs.set(jobId, job);
+      hfVideoJobs.set(jobId, job);
 
-      // Start background pipeline wrapped in 150s timeout
+      // Run real Hugging Face text-to-video pipeline asynchronously with 180s timeout
       withTimeout(
-        executeLocalPollinationsFfmpegVideoJob(job, prompt.trim(), referenceImage),
+        executeHuggingFaceTextToVideoJob(job, prompt.trim(), referenceImage),
         VIDEO_TIMEOUT_MS,
-        'localPollinationsFfmpegVideo'
+        'huggingFaceTextToVideo'
       ).catch((err) => {
         job.status = 'failed';
-        job.error = err instanceof Error ? err.message : 'Video generation timed out.';
+        job.error = err instanceof Error ? err.message : 'Hugging Face video generation timed out.';
       });
 
       res.json({
@@ -2870,37 +2962,66 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
     }
   });
 
-  // Helper: Hold status request open briefly while a local job is actively rendering so Cloud Run keeps full CPU allocated to ffmpeg/fetch
-  async function waitForLocalJobProgress(
-    job: LocalVideoJob,
+  // Helper: Hold status request open briefly while a Hugging Face video job is active so Cloud Run keeps full CPU/network allocated
+  async function waitForHfVideoJobProgress(
+    job: HfVideoJob,
     maxWaitMs = 3000
   ): Promise<void> {
     if (job.status !== 'in_progress') return;
     const initialStep = job.stepCount;
+    const initialNote = job.latestNote;
     const deadline = Date.now() + maxWaitMs;
     while (Date.now() < deadline) {
-      if (job.status !== 'in_progress' || job.stepCount !== initialStep) {
+      if (
+        job.status !== 'in_progress' ||
+        job.stepCount !== initialStep ||
+        job.latestNote !== initialNote
+      ) {
         return;
       }
       await new Promise((r) => setTimeout(r, 250));
     }
   }
 
-  // Poll video generation operation status (supports Magic Hour projects, local ffmpeg jobs, and Gemini Interactions)
+  // Poll video generation operation status (supports Hugging Face real text-to-video jobs, Magic Hour projects, and Gemini Interactions)
   app.get('/api/generate/video/status/:id', async (req, res) => {
     try {
       const interactionId = req.params.id;
-      const VIDEO_TIMEOUT_MS = 150000;
+      const VIDEO_TIMEOUT_MS = 180000;
 
-      // 1. Check Magic Hour Video Project status (`magichour:<projectId>`)
+      // 1. Check Hugging Face continuous-motion video job store (`hf-video-...`)
+      const hfJob = hfVideoJobs.get(interactionId);
+      if (hfJob) {
+        await waitForHfVideoJobProgress(hfJob, 3000);
+        if (hfJob.status === 'failed') {
+          res.status(200).json({
+            interactionId: hfJob.id,
+            status: 'failed',
+            error: hfJob.error || 'Hugging Face video generation failed.',
+            isPaidKeyError: false,
+          });
+          return;
+        }
+        res.json({
+          interactionId: hfJob.id,
+          status: hfJob.status,
+          stepCount: hfJob.stepCount,
+          latestNote: hfJob.latestNote,
+          videoBase64: hfJob.videoBase64,
+          modelUsed: hfJob.modelUsed,
+          mimeType: hfJob.mimeType || 'video/mp4',
+        });
+        return;
+      }
+
+      // 2. Check legacy Magic Hour Video Project status (`magichour:<projectId>`)
       if (interactionId.startsWith('magichour:')) {
         const meta = magicHourJobMetaMap.get(interactionId);
 
-        // If this Magic Hour job already switched to local ffmpeg fallback, poll that fallback job
         if (meta?.fallbackJobId) {
-          const fbJob = localVideoJobs.get(meta.fallbackJobId);
+          const fbJob = hfVideoJobs.get(meta.fallbackJobId);
           if (fbJob) {
-            await waitForLocalJobProgress(fbJob, 3000);
+            await waitForHfVideoJobProgress(fbJob, 3000);
             if (fbJob.status === 'failed') {
               res.status(200).json({
                 interactionId,
@@ -2992,41 +3113,6 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
         }
 
         if (rawStatus === 'error' || rawStatus === 'failed' || rawStatus === 'canceled') {
-          // Automatically fall back to local Pollinations + ffmpeg MP4 pipeline if Magic Hour job fails
-          if (meta && !meta.fallbackJobId) {
-            const fbId = `ffmpeg-fallback-${Date.now()}`;
-            const fbJob: LocalVideoJob = {
-              id: fbId,
-              status: 'in_progress',
-              stepCount: 1,
-              latestNote: 'Switching to Pollinations + ffmpeg MP4 pipeline...',
-              mimeType: 'video/mp4',
-              aspectRatio: meta.aspectRatio,
-              duration: meta.duration,
-              createdAt: Date.now(),
-            };
-            localVideoJobs.set(fbId, fbJob);
-            meta.fallbackJobId = fbId;
-
-            withTimeout(
-              executeLocalPollinationsFfmpegVideoJob(fbJob, meta.prompt, meta.referenceImage),
-              VIDEO_TIMEOUT_MS,
-              'localPollinationsFfmpegFallback'
-            ).catch((err) => {
-              fbJob.status = 'failed';
-              fbJob.error = err instanceof Error ? err.message : 'Video generation failed.';
-            });
-
-            res.json({
-              interactionId,
-              status: 'in_progress',
-              stepCount: 1,
-              latestNote: fbJob.latestNote,
-              mimeType: 'video/mp4',
-            });
-            return;
-          }
-
           const errDetail =
             typeof mhData.error === 'string'
               ? mhData.error
@@ -3040,7 +3126,6 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
           return;
         }
 
-        // Still queued / rendering
         res.json({
           interactionId,
           status: 'in_progress',
@@ -3050,30 +3135,6 @@ Return ONLY a valid JSON array of ${frameCount} strings with no markdown fences.
               ? 'Queued on Magic Hour AI video cluster...'
               : 'Rendering AI video frames on Magic Hour...',
           mimeType: 'video/mp4',
-        });
-        return;
-      }
-
-      // 2. Check local Pollinations + ffmpeg video job store
-      const localJob = localVideoJobs.get(interactionId);
-      if (localJob) {
-        await waitForLocalJobProgress(localJob, 3000);
-        if (localJob.status === 'failed') {
-          res.status(200).json({
-            interactionId: localJob.id,
-            status: 'failed',
-            error: localJob.error || 'Video generation failed.',
-            isPaidKeyError: false,
-          });
-          return;
-        }
-        res.json({
-          interactionId: localJob.id,
-          status: localJob.status,
-          stepCount: localJob.stepCount,
-          latestNote: localJob.latestNote,
-          videoBase64: localJob.videoBase64,
-          mimeType: localJob.mimeType || 'video/mp4',
         });
         return;
       }
