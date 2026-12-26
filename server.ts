@@ -1099,6 +1099,8 @@ async function startServer() {
         groundingMode = 'auto',
         language = 'Auto',
         userLocation,
+        confidenceHighlighting = true,
+        referencedChats = [],
       } = req.body as {
         messages: Array<{
           role: 'user' | 'model';
@@ -1116,6 +1118,13 @@ async function startServer() {
         groundingMode?: 'auto' | 'search' | 'maps';
         language?: string;
         userLocation?: { latitude: number; longitude: number; label?: string };
+        confidenceHighlighting?: boolean;
+        referencedChats?: Array<{
+          id?: string;
+          title?: string;
+          handle?: string;
+          messages?: Array<{ role?: string; text?: string }>;
+        }>;
       };
 
       if (!Array.isArray(messages) || messages.length === 0) {
@@ -1270,6 +1279,78 @@ async function startServer() {
         ? `\n\n[CODING ASSISTANCE MODE ACTIVE]\nThe user is asking a programming or software engineering question. Provide expert coding assistance:\n- If writing code: output clean, complete, well-structured, runnable code inside fenced code blocks with the language tag, handling edge cases and best practices.\n- If explaining code: explain the logic, flow, and key constructs clearly step-by-step.\n- If debugging: pinpoint the exact bug or error root cause, explain why it happens, and provide the fixed code.\n- If improving/refactoring: enhance performance, readability, type-safety, and maintainability.`
         : '';
 
+      // Sanitize and format cross-referenced past chats (@Chat1, @Chat2, etc.)
+      const sanitizedReferencedChats = Array.isArray(referencedChats)
+        ? referencedChats
+            .slice(0, 5)
+            .map((chat, idx) => {
+              const handle =
+                typeof chat?.handle === 'string' && chat.handle.trim()
+                  ? chat.handle.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || `Chat${idx + 1}`
+                  : `Chat${idx + 1}`;
+              const title =
+                typeof chat?.title === 'string' && chat.title.trim()
+                  ? chat.title.trim().slice(0, 120)
+                  : `Referenced Chat ${idx + 1}`;
+              const rawMsgs = Array.isArray(chat?.messages) ? chat.messages : [];
+              const formattedLines: string[] = [];
+              let usedChars = 0;
+
+              for (const m of rawMsgs) {
+                const speaker = m?.role === 'model' ? 'Assistant' : 'User';
+                const rawText = typeof m?.text === 'string' ? m.text : '';
+                const cleaned = rawText
+                  .replace(/\[\[\s*(?:fact|inference|guess)\s*:\s*([\s\S]*?)\]\]/gi, '$1')
+                  .trim()
+                  .slice(0, 2000);
+                if (!cleaned) continue;
+                const line = `${speaker}: ${cleaned}`;
+                if (usedChars + line.length > 8000 && formattedLines.length > 0) {
+                  break;
+                }
+                usedChars += line.length;
+                formattedLines.push(line);
+              }
+
+              if (formattedLines.length === 0) return null;
+              return { handle, title, transcript: formattedLines.join('\n') };
+            })
+            .filter((item): item is { handle: string; title: string; transcript: string } => item !== null)
+        : [];
+
+      const crossRefContextBlock =
+        sanitizedReferencedChats.length > 0
+          ? [
+              '[CROSS-REFERENCED PAST CHATS]',
+              'The user explicitly @mentioned the past conversations below to cross-reference and merge with the current conversation.',
+              'Instructions:',
+              '- Review the key claims, findings, and conclusions from each referenced chat.',
+              '- Clearly note agreements, contradictions, or missing context between the referenced chats and the current prompt.',
+              '- Merge their conclusions directly into a unified, actionable answer, citing them naturally by handle (e.g., @Chat1).',
+              ...sanitizedReferencedChats.map(
+                (rc) => `### @${rc.handle} — "${rc.title}"\n${rc.transcript}`
+              ),
+              '[END CROSS-REFERENCED PAST CHATS]',
+            ].join('\n\n')
+          : '';
+
+      const confidenceDirectiveBlock =
+        confidenceHighlighting !== false
+          ? [
+              '[INLINE CONFIDENCE HIGHLIGHTING ACTIVE]',
+              'Annotate substantive prose claims inline using these exact markers so the UI can color-code reliability directly on the text:',
+              '- [[fact: ...]] -> verified, well-established facts, definitions, formulas, or statements directly grounded in the provided sources or referenced chats (rendered green).',
+              '- [[inference: ...]] -> logical deductions, syntheses, comparisons, or reasoned interpretations derived from facts (rendered yellow).',
+              '- [[guess: ...]] -> uncertain estimates, speculation, subjective predictions, or unverified claims that require human fact-checking (rendered red).',
+              'Formatting rules (strict):',
+              '- Close every opening [[fact: / [[inference: / [[guess: tag with ]] and never nest tags inside one another.',
+              '- Do NOT put tags inside Markdown headings (#), fenced code blocks (```), inline code (`...`), raw URLs, or LaTeX math ($...$).',
+              '- Tag concise clauses or key sentences naturally inside normal paragraphs and bullet points so the text stays easy to read.',
+              '- If the answer is purely a short greeting or only code, you do not need to force tags.',
+              '- Apply this strictly regardless of output language (keep tag names fact, inference, guess in English).',
+            ].join('\n')
+          : '';
+
       // PRIMARY ENGINE: Ultra-Fast Groq LPU Streaming when Groq API key is configured
       if (groqKey) {
         let urlContextBlock = '';
@@ -1294,6 +1375,8 @@ async function startServer() {
         let hasImageAttachment = false;
         const systemParts = [effectiveSystemInstruction];
         if (codingDirectiveBlock) systemParts.push(codingDirectiveBlock.trim());
+        if (confidenceDirectiveBlock) systemParts.push(confidenceDirectiveBlock);
+        if (crossRefContextBlock) systemParts.push(crossRefContextBlock);
         if (locationContextBlock) systemParts.push(locationContextBlock);
         if (liveSearchContextBlock) systemParts.push(liveSearchContextBlock);
 
@@ -1359,9 +1442,19 @@ async function startServer() {
             textChunks.push(locationContextBlock);
           }
 
+          if (isLastUserMsg && crossRefContextBlock) {
+            textChunks.push(crossRefContextBlock);
+          }
+
           if (msg.text && msg.text.trim()) {
+            const reminderLines: string[] = [promptLanguageDirective];
+            if (confidenceDirectiveBlock) {
+              reminderLines.push(
+                '[Remember: annotate substantive claims inline with [[fact: ...]], [[inference: ...]], or [[guess: ...]] without nesting or wrapping code/headings/URLs.]'
+              );
+            }
             textChunks.push(
-              isLastUserMsg ? `${msg.text}\n\n${promptLanguageDirective}` : msg.text
+              isLastUserMsg ? `${msg.text}\n\n${reminderLines.join('\n')}` : msg.text
             );
           } else if (textChunks.length > 0 || imageParts.length > 0) {
             textChunks.push(`Please analyze the attached file(s). ${promptLanguageDirective}`);
@@ -1615,15 +1708,41 @@ async function startServer() {
           }
         };
 
+        const geminiSystemInstructionParts = [effectiveSystemInstruction];
+        if (codingDirectiveBlock) geminiSystemInstructionParts.push(codingDirectiveBlock.trim());
+        if (confidenceDirectiveBlock) geminiSystemInstructionParts.push(confidenceDirectiveBlock);
+        if (crossRefContextBlock) geminiSystemInstructionParts.push(crossRefContextBlock);
+        const geminiSystemInstruction = geminiSystemInstructionParts.join('\n\n');
+
+        const geminiContents = contents.map((item, idx) => {
+          const isLastUser = idx === contents.length - 1 && item.role === 'user';
+          if (!isLastUser || (!crossRefContextBlock && !confidenceDirectiveBlock)) {
+            return item;
+          }
+          const extraParts: Array<Record<string, unknown>> = [];
+          if (crossRefContextBlock) {
+            extraParts.push({ text: crossRefContextBlock });
+          }
+          if (confidenceDirectiveBlock) {
+            extraParts.push({
+              text: '[Remember: annotate substantive claims inline with [[fact: ...]], [[inference: ...]], or [[guess: ...]] without nesting or wrapping code/headings/URLs.]',
+            });
+          }
+          return {
+            ...item,
+            parts: [...extraParts, ...item.parts],
+          };
+        });
+
         for (const modelName of candidateModels) {
           if (completedSuccessfully) break;
           try {
             const streamResponse = (await withTimeout(
               ai.models.generateContentStream({
                 model: modelName,
-                contents,
+                contents: geminiContents,
                 config: {
-                  systemInstruction: effectiveSystemInstruction,
+                  systemInstruction: geminiSystemInstruction,
                   ...getFastThinkingConfig(modelName),
                   ...(tools.length > 0 ? { tools } : {}),
                   ...(toolConfig ? { toolConfig } : {}),
@@ -1650,10 +1769,18 @@ async function startServer() {
 
       // Final non-streaming fallback if all streaming endpoints experienced transient issues
       if (!completedSuccessfully || !streamedAnyText) {
+        const finalSystemInstruction = [
+          effectiveSystemInstruction,
+          codingDirectiveBlock.trim(),
+          confidenceDirectiveBlock,
+          crossRefContextBlock,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
         const fallbackText = await generateFreeTierText(
           ai,
           contents,
-          effectiveSystemInstruction
+          finalSystemInstruction
         );
         if (fallbackText && fallbackText.trim()) {
           sendEvent({ type: 'delta', text: fallbackText });

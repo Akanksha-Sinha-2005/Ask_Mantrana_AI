@@ -1,14 +1,17 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowUp,
+  AtSign,
   FileText,
   Film,
   Globe,
+  Highlighter,
   Image as ImageIcon,
   Loader2,
   MapPin,
   MessageSquare,
+  MessageSquareText,
   Mic,
   MicOff,
   Music,
@@ -23,8 +26,14 @@ import {
   GenerationOptions,
   INDIAN_OFFICIAL_LANGUAGES,
   OfficialIndianLanguage,
+  ReferencedChatSummary,
 } from '../types';
 import { formatFileSize } from '../utils/fileProcessor';
+
+export interface MentionableChatOption extends ReferencedChatSummary {
+  preview: string;
+  updatedAt: number;
+}
 
 interface ComposerProps {
   input: string;
@@ -34,6 +43,10 @@ interface ComposerProps {
   options: GenerationOptions;
   onChangeOptions: React.Dispatch<React.SetStateAction<GenerationOptions>>;
   attachments: FileAttachment[];
+  availableChats?: MentionableChatOption[];
+  referencedChats?: ReferencedChatSummary[];
+  onAddReferencedChat?: (chat: ReferencedChatSummary) => void;
+  onRemoveReferencedChat?: (id: string) => void;
   isProcessingFiles: boolean;
   isGenerating: boolean;
   onAttachFiles: (files: FileList | File[]) => void;
@@ -53,6 +66,10 @@ export const Composer: React.FC<ComposerProps> = ({
   options,
   onChangeOptions,
   attachments,
+  availableChats = [],
+  referencedChats = [],
+  onAddReferencedChat,
+  onRemoveReferencedChat,
   isProcessingFiles,
   isGenerating,
   onAttachFiles,
@@ -65,6 +82,10 @@ export const Composer: React.FC<ComposerProps> = ({
 }) => {
   const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const textareaRef = externalTextareaRef || internalTextareaRef;
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionRange, setMentionRange] = useState<{ start: number; end: number } | null>(null);
+  const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
+  const [isMentionForcedOpen, setIsMentionForcedOpen] = useState(false);
   const selectedLanguageOption =
     INDIAN_OFFICIAL_LANGUAGES.find((l) => l.name === options.language) ||
     INDIAN_OFFICIAL_LANGUAGES[0];
@@ -316,12 +337,142 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Escape' && isRecording) {
-      e.preventDefault();
-      e.stopPropagation();
-      stopRecording();
+  const filteredMentionChats = useMemo(() => {
+    const query = (mentionQuery || '').trim().toLowerCase();
+    const unselected = availableChats.filter(
+      (c) => !referencedChats.some((ref) => ref.id === c.id)
+    );
+    if (!query) return unselected.slice(0, 8);
+    return unselected
+      .filter(
+        (c) =>
+          c.handle.toLowerCase().includes(query) ||
+          c.title.toLowerCase().includes(query) ||
+          c.preview.toLowerCase().includes(query)
+      )
+      .slice(0, 8);
+  }, [availableChats, mentionQuery, referencedChats]);
+
+  const showMentionPopover =
+    mode === 'chat' &&
+    availableChats.length > 0 &&
+    (mentionQuery !== null || isMentionForcedOpen);
+
+  useEffect(() => {
+    setMentionActiveIdx(0);
+  }, [mentionQuery, isMentionForcedOpen]);
+
+  const detectMentionAtCursor = (value: string, cursorPos: number) => {
+    const textBefore = value.slice(0, cursorPos);
+    const match = textBefore.match(/(?:^|\s)@([^\s@]*)$/);
+    if (match) {
+      const token = `@${match[1]}`;
+      const start = textBefore.length - token.length;
+      setMentionQuery(match[1]);
+      setMentionRange({ start, end: cursorPos });
+      setIsMentionForcedOpen(false);
+    } else {
+      setMentionQuery(null);
+      setMentionRange(null);
+    }
+  };
+
+  const selectMentionChat = (chat: MentionableChatOption) => {
+    const el = textareaRef.current;
+    const mentionToken = `@${chat.handle}`;
+
+    if (mentionRange) {
+      const before = input.slice(0, mentionRange.start);
+      const after = input.slice(mentionRange.end);
+      const needsTrailingSpace = after.length === 0 || !after.startsWith(' ');
+      const nextValue = `${before}${mentionToken}${needsTrailingSpace ? ' ' : ''}${after}`;
+      onChangeInput(nextValue);
+      const nextCursor = mentionRange.start + mentionToken.length + (needsTrailingSpace ? 1 : 0);
+      requestAnimationFrame(() => {
+        el?.focus();
+        el?.setSelectionRange(nextCursor, nextCursor);
+      });
+    } else {
+      const trimmedEnd = input.endsWith(' ') || input.length === 0 ? input : `${input} `;
+      const nextValue = `${trimmedEnd}${mentionToken} `;
+      onChangeInput(nextValue);
+      requestAnimationFrame(() => {
+        el?.focus();
+        el?.setSelectionRange(nextValue.length, nextValue.length);
+      });
+    }
+
+    onAddReferencedChat?.({
+      id: chat.id,
+      title: chat.title,
+      handle: chat.handle,
+      messageCount: chat.messageCount,
+    });
+
+    setMentionQuery(null);
+    setMentionRange(null);
+    setIsMentionForcedOpen(false);
+  };
+
+  const handleOpenMentionPicker = () => {
+    if (isMentionForcedOpen || mentionQuery !== null) {
+      setIsMentionForcedOpen(false);
+      setMentionQuery(null);
+      setMentionRange(null);
       return;
+    }
+    setIsMentionForcedOpen(true);
+    setMentionQuery('');
+    const el = textareaRef.current;
+    if (el) {
+      const pos = el.selectionStart ?? input.length;
+      setMentionRange(null);
+      requestAnimationFrame(() => {
+        el.focus();
+        el.setSelectionRange(pos, pos);
+      });
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (showMentionPopover && filteredMentionChats.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setMentionActiveIdx((prev) => (prev + 1) % filteredMentionChats.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setMentionActiveIdx(
+          (prev) => (prev - 1 + filteredMentionChats.length) % filteredMentionChats.length
+        );
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey)) {
+        e.preventDefault();
+        const chosen = filteredMentionChats[mentionActiveIdx] || filteredMentionChats[0];
+        if (chosen) {
+          selectMentionChat(chosen);
+        }
+        return;
+      }
+    }
+
+    if (e.key === 'Escape') {
+      if (showMentionPopover) {
+        e.preventDefault();
+        e.stopPropagation();
+        setMentionQuery(null);
+        setMentionRange(null);
+        setIsMentionForcedOpen(false);
+        return;
+      }
+      if (isRecording) {
+        e.preventDefault();
+        e.stopPropagation();
+        stopRecording();
+        return;
+      }
     }
 
     // Ctrl+Enter (or Cmd+Enter) always sends the message across all devices
@@ -427,10 +578,124 @@ export const Composer: React.FC<ComposerProps> = ({
       )}
 
       {/* Composer Box */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs focus-within:border-teal-600 dark:focus-within:border-teal-500 transition-colors">
-        {/* Attached File Chips */}
-        {(attachments.length > 0 || isProcessingFiles) && (
+      <div className="relative rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs focus-within:border-teal-600 dark:focus-within:border-teal-500 transition-colors">
+        {/* @mention Past Chat Autocomplete Popover */}
+        {showMentionPopover && (
+          <div
+            role="listbox"
+            aria-label="Cross-reference past chats"
+            className="absolute bottom-full left-0 right-0 mb-2 z-30 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg overflow-hidden"
+          >
+            <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                Reference a past chat
+              </span>
+              <div className="flex items-center gap-2">
+                <span className="hidden sm:inline">Arrow keys · Enter to select</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMentionQuery(null);
+                    setMentionRange(null);
+                    setIsMentionForcedOpen(false);
+                  }}
+                  className="p-0.5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                  aria-label="Close chat mention picker"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+            {filteredMentionChats.length === 0 ? (
+              <div className="px-3.5 py-3 text-xs text-slate-500 dark:text-slate-400">
+                No matching past chats found.
+              </div>
+            ) : (
+              <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
+                {filteredMentionChats.map((chat, idx) => {
+                  const isActive = idx === mentionActiveIdx;
+                  return (
+                    <button
+                      key={chat.id}
+                      type="button"
+                      role="option"
+                      aria-selected={isActive}
+                      onMouseEnter={() => setMentionActiveIdx(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        selectMentionChat(chat);
+                      }}
+                      className={`w-full text-left px-3.5 py-2.5 flex items-start justify-between gap-3 transition-colors cursor-pointer ${
+                        isActive
+                          ? 'bg-teal-50/90 dark:bg-teal-950/50'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <MessageSquareText
+                          className={`w-4 h-4 mt-0.5 shrink-0 ${
+                            isActive
+                              ? 'text-teal-600 dark:text-teal-400'
+                              : 'text-slate-400 dark:text-slate-500'
+                          }`}
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs">
+                            <span className="font-mono font-semibold text-teal-700 dark:text-teal-300 shrink-0">
+                              @{chat.handle}
+                            </span>
+                            <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">
+                              ·
+                            </span>
+                            <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                              {chat.title}
+                            </span>
+                          </div>
+                          {chat.preview && (
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                              {chat.preview}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <span className="text-[11px] text-slate-400 dark:text-slate-500 whitespace-nowrap shrink-0 tabular-nums mt-0.5">
+                        {chat.messageCount} {chat.messageCount === 1 ? 'msg' : 'msgs'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Referenced Chat Chips & Attached File Chips */}
+        {(referencedChats.length > 0 || attachments.length > 0 || isProcessingFiles) && (
           <div className="flex flex-wrap items-center gap-2 px-3 sm:px-3.5 pt-2.5 pb-1.5 border-b border-slate-100 dark:border-slate-800/70">
+            {referencedChats.map((refChat) => (
+              <div
+                key={refChat.id}
+                className="inline-flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-lg bg-teal-50 dark:bg-teal-950/50 border border-teal-200/80 dark:border-teal-800/70 text-xs text-teal-900 dark:text-teal-100 max-w-[240px]"
+              >
+                <MessageSquareText className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+                <span className="font-mono font-semibold text-teal-700 dark:text-teal-300 shrink-0">
+                  @{refChat.handle}
+                </span>
+                <span className="truncate text-[11px] text-teal-800/90 dark:text-teal-200/90">
+                  {refChat.title}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onRemoveReferencedChat?.(refChat.id)}
+                  className="p-0.5 rounded-md text-teal-600/80 hover:text-teal-900 dark:text-teal-400 dark:hover:text-teal-100 hover:bg-teal-200/60 dark:hover:bg-teal-900/60 cursor-pointer shrink-0"
+                  title={`Remove @${refChat.handle} reference`}
+                  aria-label={`Remove @${refChat.handle} reference`}
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            ))}
+
             {attachments.map((att) => (
               <div
                 key={att.id}
@@ -480,10 +745,22 @@ export const Composer: React.FC<ComposerProps> = ({
             dir="auto"
             rows={1}
             value={input}
-            onChange={(e) => onChangeInput(e.target.value)}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              onChangeInput(nextVal);
+              detectMentionAtCursor(nextVal, e.target.selectionStart ?? nextVal.length);
+            }}
+            onClick={(e) => {
+              const target = e.currentTarget;
+              detectMentionAtCursor(target.value, target.selectionStart ?? target.value.length);
+            }}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            placeholder={placeholders[mode]}
+            placeholder={
+              mode === 'chat' && availableChats.length > 0
+                ? 'Ask Mantrana AI (type @ to reference a past chat)'
+                : placeholders[mode]
+            }
             className="w-full resize-none bg-transparent text-base sm:text-[15px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none leading-relaxed max-h-[130px] sm:max-h-[180px]"
           />
         </div>
@@ -537,6 +814,54 @@ export const Composer: React.FC<ComposerProps> = ({
                 <MapPin className="w-3 h-3" />
                 <span>Maps</span>
               </button>
+
+              <span aria-hidden="true" className="text-slate-300 dark:text-slate-700 mx-0.5">
+                ·
+              </span>
+
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeOptions((prev) => ({
+                    ...prev,
+                    confidenceHighlighting: !prev.confidenceHighlighting,
+                  }))
+                }
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md transition-colors cursor-pointer shrink-0 ${
+                  options.confidenceHighlighting
+                    ? 'bg-slate-900/5 dark:bg-slate-100/10 text-slate-900 dark:text-slate-100 font-medium'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+                title="Toggle inline confidence highlighting (green: verified fact, yellow: inference, red: guess)"
+                aria-pressed={options.confidenceHighlighting}
+              >
+                <Highlighter className="w-3 h-3" />
+                <span>Confidence</span>
+                {options.confidenceHighlighting && (
+                  <span aria-hidden="true" className="inline-flex items-center gap-0.5 ml-0.5">
+                    <span className="w-1.5 h-1.5 rounded-[1px] bg-emerald-500" />
+                    <span className="w-1.5 h-1.5 rounded-[1px] bg-amber-500" />
+                    <span className="w-1.5 h-1.5 rounded-[1px] bg-rose-500" />
+                  </span>
+                )}
+              </button>
+
+              {availableChats.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleOpenMentionPicker}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md transition-colors cursor-pointer shrink-0 ${
+                    showMentionPopover
+                      ? 'bg-teal-500/15 text-teal-700 dark:text-teal-300 font-medium'
+                      : 'bg-slate-100 dark:bg-slate-800 hover:text-slate-800 dark:hover:text-slate-200'
+                  }`}
+                  title="Reference a past chat to cross-check and merge conclusions (or type @)"
+                  aria-expanded={showMentionPopover}
+                >
+                  <AtSign className="w-3 h-3" />
+                  <span>Mention chat</span>
+                </button>
+              )}
             </div>
           )}
 

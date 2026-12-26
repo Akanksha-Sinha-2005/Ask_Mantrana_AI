@@ -87,11 +87,26 @@ export const INDIAN_OFFICIAL_LANGUAGES: readonly IndianLanguageOption[] = [
 export interface GenerationOptions {
   language: OfficialIndianLanguage;
   chatGrounding: 'auto' | 'search' | 'maps';
+  confidenceHighlighting: boolean;
   imageAspectRatio: '1:1' | '16:9' | '9:16' | '4:3' | '3:4';
   imageSize: '1K' | '2K' | '4K';
   videoAspectRatio: '16:9' | '9:16';
   videoDuration: '5s' | '10s';
   musicTrackType: 'clip' | 'pro';
+}
+
+export interface ReferencedChatSummary {
+  id: string;
+  title: string;
+  handle: string;
+  messageCount: number;
+}
+
+export interface ReferencedChatPayload {
+  id: string;
+  title: string;
+  handle: string;
+  messages: Array<{ role: 'user' | 'model'; text: string }>;
 }
 
 export interface GeneratedMedia {
@@ -122,6 +137,7 @@ export interface ChatMessage {
   createdAt: number;
   mode: ComposerMode;
   attachments?: FileAttachment[];
+  referencedChats?: ReferencedChatSummary[];
   sources?: GroundingSource[];
   generatedMedia?: GeneratedMedia;
   videoProgress?: VideoProgressState;

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -16,6 +16,7 @@ import {
   MapPin,
   Menu,
   MessageSquare,
+  MessageSquareText,
   Monitor,
   Moon,
   PanelLeft,
@@ -38,6 +39,8 @@ import {
   GroundingSource,
   INDIAN_OFFICIAL_LANGUAGES,
   OfficialIndianLanguage,
+  ReferencedChatPayload,
+  ReferencedChatSummary,
   ToastNotice,
   UserAccount,
 } from './types';
@@ -56,10 +59,11 @@ import {
   extractUrlsFromText,
 } from './utils/intentDetector';
 import { Sidebar } from './components/Sidebar';
-import { Composer } from './components/Composer';
+import { Composer, MentionableChatOption } from './components/Composer';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { GeneratedMediaCard } from './components/GeneratedMediaCard';
 import { AuthModal } from './components/AuthModal';
+import { stripConfidenceTags } from './utils/confidenceMarkup';
 
 function createFreshSession(userEmail?: string): ChatSession {
   const now = Date.now();
@@ -74,7 +78,7 @@ function createFreshSession(userEmail?: string): ChatSession {
 }
 
 function stripMarkdownForSpeech(text: string): string {
-  return text
+  return stripConfidenceTags(text)
     .replace(/```[\w-]*\n([\s\S]*?)```/g, '$1')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
@@ -89,6 +93,133 @@ function stripMarkdownForSpeech(text: string): string {
     .replace(/^\s*[-+:]{3,}\s*$/gm, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+const MAX_REFERENCED_CHATS = 5;
+const MAX_REF_CHAT_CHARS = 8000;
+
+function extractMentionPreview(session: ChatSession): string {
+  const msgs = session.messages.filter((m) => !m.error);
+  const lastModel = [...msgs].reverse().find((m) => m.role === 'model' && m.text.trim());
+  const source =
+    lastModel || [...msgs].reverse().find((m) => m.text.trim()) || msgs[msgs.length - 1];
+  if (!source) return 'Empty conversation';
+  const cleaned = stripConfidenceTags(source.text || '')
+    .replace(/```[\s\S]*?```/g, ' [code] ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned) {
+    return cleaned.length > 110 ? `${cleaned.slice(0, 107)}...` : cleaned;
+  }
+  if (source.generatedMedia) {
+    return `Generated ${source.generatedMedia.type}`;
+  }
+  return 'Conversation turn';
+}
+
+function resolveReferencedChatsForTurn(
+  text: string,
+  explicitRefs: ReferencedChatSummary[],
+  mentionableChats: MentionableChatOption[]
+): ReferencedChatSummary[] {
+  const byId = new Map<string, ReferencedChatSummary>();
+  const validById = new Map(mentionableChats.map((c) => [c.id, c]));
+
+  for (const ref of explicitRefs) {
+    if (byId.size >= MAX_REFERENCED_CHATS) break;
+    const match = validById.get(ref.id);
+    if (match) {
+      byId.set(match.id, {
+        id: match.id,
+        title: match.title,
+        handle: match.handle,
+        messageCount: match.messageCount,
+      });
+    }
+  }
+
+  // Match typed @Chat1, @chat2, etc. (not inside email addresses)
+  const handleRegex = /(?:^|\s)@(chat\d+)\b/gi;
+  let match: RegExpExecArray | null;
+  while ((match = handleRegex.exec(text)) !== null) {
+    if (byId.size >= MAX_REFERENCED_CHATS) break;
+    const token = match[1].toLowerCase();
+    const found = mentionableChats.find((c) => c.handle.toLowerCase() === token);
+    if (found && !byId.has(found.id)) {
+      byId.set(found.id, {
+        id: found.id,
+        title: found.title,
+        handle: found.handle,
+        messageCount: found.messageCount,
+      });
+    }
+  }
+
+  // Match typed @<Title> (exact normalized title match after @)
+  if (byId.size < MAX_REFERENCED_CHATS && text.includes('@')) {
+    const lowerText = text.toLowerCase();
+    for (const chat of mentionableChats) {
+      if (byId.size >= MAX_REFERENCED_CHATS) break;
+      if (byId.has(chat.id)) continue;
+      const titleLower = (chat.title || '').trim().toLowerCase();
+      if (titleLower.length < 3) continue;
+      const needle = `@${titleLower}`;
+      const idx = lowerText.indexOf(needle);
+      if (idx === -1) continue;
+      const charBefore = idx === 0 ? ' ' : lowerText[idx - 1];
+      const charAfter = lowerText[idx + needle.length] || ' ';
+      if (/\s/.test(charBefore) && /[\s.,;:!?)]/.test(charAfter)) {
+        byId.set(chat.id, {
+          id: chat.id,
+          title: chat.title,
+          handle: chat.handle,
+          messageCount: chat.messageCount,
+        });
+      }
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+function buildReferencedChatPayloads(
+  refs: ReferencedChatSummary[] | undefined,
+  sessions: ChatSession[]
+): ReferencedChatPayload[] {
+  if (!refs || refs.length === 0) return [];
+  const payloads: ReferencedChatPayload[] = [];
+  for (const ref of refs.slice(0, MAX_REFERENCED_CHATS)) {
+    const session = sessions.find((s) => s.id === ref.id);
+    if (!session) continue;
+    const validMsgs = session.messages.filter((m) => !m.error);
+    const selected: Array<{ role: 'user' | 'model'; text: string }> = [];
+    let totalChars = 0;
+
+    for (let i = validMsgs.length - 1; i >= 0; i--) {
+      const m = validMsgs[i];
+      let cleaned = stripConfidenceTags(m.text || '').trim();
+      if (!cleaned && m.generatedMedia) {
+        cleaned = `[Generated ${m.generatedMedia.type}: ${m.generatedMedia.prompt || ''}]`;
+      }
+      if (!cleaned) continue;
+      const truncated = cleaned.length > 2000 ? `${cleaned.slice(0, 1997)}...` : cleaned;
+      if (totalChars + truncated.length > MAX_REF_CHAT_CHARS && selected.length > 0) {
+        break;
+      }
+      totalChars += truncated.length;
+      selected.unshift({ role: m.role, text: truncated });
+    }
+
+    if (selected.length > 0) {
+      payloads.push({
+        id: session.id,
+        title: session.title || ref.title,
+        handle: ref.handle,
+        messages: selected,
+      });
+    }
+  }
+  return payloads;
 }
 
 function detectSpeechLang(text: string, preferredLanguage?: OfficialIndianLanguage): string {
@@ -254,12 +385,14 @@ export default function App() {
   const [generationOptions, setGenerationOptions] = useState<GenerationOptions>({
     language: 'Auto',
     chatGrounding: 'auto',
+    confidenceHighlighting: true,
     imageAspectRatio: '1:1',
     imageSize: '1K',
     videoAspectRatio: '16:9',
     videoDuration: '5s',
     musicTrackType: 'clip',
   });
+  const [referencedChats, setReferencedChats] = useState<ReferencedChatSummary[]>([]);
   const [userLocation, setUserLocation] = useState<
     { latitude: number; longitude: number; label?: string } | undefined
   >(() => {
@@ -527,6 +660,41 @@ export default function App() {
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) || sessions[0] || null;
 
+  const sessionsRef = useRef<ChatSession[]>(sessions);
+  sessionsRef.current = sessions;
+
+  useEffect(() => {
+    setReferencedChats([]);
+  }, [activeSessionId]);
+
+  const mentionableChats = useMemo<MentionableChatOption[]>(() => {
+    const currentId = activeSession?.id;
+    return sessions
+      .filter((s) => s.id !== currentId && s.messages.length > 0)
+      .slice()
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map((s, idx) => ({
+        id: s.id,
+        title: s.title || `Chat ${idx + 1}`,
+        handle: `Chat${idx + 1}`,
+        messageCount: s.messages.length,
+        updatedAt: s.updatedAt,
+        preview: extractMentionPreview(s),
+      }));
+  }, [activeSession?.id, sessions]);
+
+  const handleAddReferencedChat = useCallback((chat: ReferencedChatSummary) => {
+    setReferencedChats((prev) => {
+      if (prev.some((c) => c.id === chat.id)) return prev;
+      if (prev.length >= MAX_REFERENCED_CHATS) return prev;
+      return [...prev, chat];
+    });
+  }, []);
+
+  const handleRemoveReferencedChat = useCallback((id: string) => {
+    setReferencedChats((prev) => prev.filter((c) => c.id !== id));
+  }, []);
+
   const activeMessages = activeSession?.messages ?? [];
   const lastMessage =
     activeMessages.length > 0 ? activeMessages[activeMessages.length - 1] : null;
@@ -702,6 +870,7 @@ export default function App() {
     setActiveSessionId(fresh.id);
     setInput('');
     setAttachments([]);
+    setReferencedChats([]);
     setMode('chat');
     saveSession(fresh, activeEmail);
     setTimeout(() => {
@@ -1189,7 +1358,7 @@ export default function App() {
           const isRecentTurn = idx >= recentWindow.length - 2;
           return {
             role: m.role,
-            text: m.text,
+            text: m.role === 'model' ? stripConfidenceTags(m.text) : m.text,
             attachments: m.attachments?.map((att) => ({
               name: att.name,
               mimeType: att.mimeType,
@@ -1240,6 +1409,11 @@ export default function App() {
           });
         };
 
+        const referencedChatPayloads = buildReferencedChatPayloads(
+          userMsg.referencedChats,
+          sessionsRef.current
+        );
+
         for (let attempt = 0; attempt < 2; attempt++) {
           if (abortController.signal.aborted) break;
           lastStreamErrorMsg = '';
@@ -1257,6 +1431,8 @@ export default function App() {
                     : generationOptions.chatGrounding,
                 language: generationOptions.language,
                 userLocation: effectiveUserLocation,
+                confidenceHighlighting: generationOptions.confidenceHighlighting,
+                referencedChats: referencedChatPayloads,
               }),
               signal: abortController.signal,
             });
@@ -1470,6 +1646,12 @@ export default function App() {
       const activeMode = overrideMode || mode;
       const effectiveMode = detectGenerationIntent(textToSend, activeMode, hasNonImageAtt);
 
+      const resolvedRefs = resolveReferencedChatsForTurn(
+        textToSend,
+        referencedChats,
+        mentionableChats
+      );
+
       const userMsg: ChatMessage = {
         id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         role: 'user',
@@ -1477,6 +1659,7 @@ export default function App() {
         createdAt: Date.now(),
         mode: effectiveMode,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
+        referencedChats: resolvedRefs.length > 0 ? resolvedRefs : undefined,
       };
 
       const currentMessages = activeSession.messages;
@@ -1495,6 +1678,7 @@ export default function App() {
 
       setInput('');
       setAttachments([]);
+      setReferencedChats([]);
       await executeTurn(activeSession.id, currentMessages, userMsg, effectiveMode);
     },
     [
@@ -1504,7 +1688,9 @@ export default function App() {
       input,
       isGenerating,
       isProcessingFiles,
+      mentionableChats,
       mode,
+      referencedChats,
       updateSessionState,
     ]
   );
@@ -1665,7 +1851,7 @@ export default function App() {
 
   const handleCopyMessage = async (msgId: string, text: string) => {
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(stripConfidenceTags(text));
       setCopiedMsgId(msgId);
       setTimeout(() => setCopiedMsgId(null), 1800);
     } catch {
@@ -1761,7 +1947,8 @@ export default function App() {
             role: m.role,
             mode: m.mode,
             createdAt: new Date(m.createdAt).toISOString(),
-            text: m.text,
+            text: m.role === 'model' ? stripConfidenceTags(m.text) : m.text,
+            referencedChats: m.referencedChats,
             attachments: m.attachments?.map((a) => ({
               name: a.name,
               mimeType: a.mimeType,
@@ -1811,8 +1998,17 @@ export default function App() {
             lines.push('');
           }
 
+          if (m.referencedChats && m.referencedChats.length > 0) {
+            lines.push(
+              `**Referenced Chats:** ${m.referencedChats
+                .map((c) => `@${c.handle} (${c.title})`)
+                .join(', ')}`
+            );
+            lines.push('');
+          }
+
           if (m.text) {
-            lines.push(m.text);
+            lines.push(m.role === 'model' ? stripConfidenceTags(m.text) : m.text);
             lines.push('');
           }
 
@@ -2219,6 +2415,10 @@ export default function App() {
                     options={generationOptions}
                     onChangeOptions={setGenerationOptions}
                     attachments={attachments}
+                    availableChats={mentionableChats}
+                    referencedChats={referencedChats}
+                    onAddReferencedChat={handleAddReferencedChat}
+                    onRemoveReferencedChat={handleRemoveReferencedChat}
                     isProcessingFiles={isProcessingFiles}
                     isGenerating={isGenerating}
                     onAttachFiles={handleAttachFiles}
@@ -2301,18 +2501,57 @@ export default function App() {
 
                       {/* Message Text / Markdown */}
                       {isUser ? (
-                        msg.text && (
-                          <p
-                            dir="auto"
-                            className="text-[15px] leading-relaxed whitespace-pre-wrap break-words"
-                          >
-                            {msg.text}
-                          </p>
-                        )
+                        <>
+                          {msg.referencedChats && msg.referencedChats.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 mb-2">
+                              {msg.referencedChats.map((ref) => {
+                                const exists = sessions.some((s) => s.id === ref.id);
+                                return (
+                                  <button
+                                    key={ref.id}
+                                    type="button"
+                                    onClick={() => {
+                                      if (exists) {
+                                        setActiveSessionId(ref.id);
+                                      } else {
+                                        addToast(
+                                          'Chat unavailable',
+                                          `"${ref.title}" is no longer in your saved history.`,
+                                          'info'
+                                        );
+                                      }
+                                    }}
+                                    title={
+                                      exists
+                                        ? `Jump to @${ref.handle}: ${ref.title}`
+                                        : `@${ref.handle}: ${ref.title} (deleted)`
+                                    }
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/80 dark:bg-slate-900/75 text-teal-700 dark:text-teal-300 border border-teal-200/80 dark:border-teal-800/70 hover:bg-teal-50 dark:hover:bg-teal-950/60 transition-colors cursor-pointer max-w-[220px]"
+                                  >
+                                    <MessageSquareText className="w-3 h-3 shrink-0" />
+                                    <span className="font-semibold shrink-0">@{ref.handle}</span>
+                                    <span className="truncate opacity-80">{ref.title}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                          {msg.text && (
+                            <p
+                              dir="auto"
+                              className="text-[15px] leading-relaxed whitespace-pre-wrap break-words"
+                            >
+                              {msg.text}
+                            </p>
+                          )}
+                        </>
                       ) : (
                         <>
                           {msg.text ? (
-                            <MarkdownRenderer content={msg.text} />
+                            <MarkdownRenderer
+                              content={msg.text}
+                              showConfidenceHighlights={generationOptions.confidenceHighlighting}
+                            />
                           ) : msg.isStreaming ? (
                             <div className="flex items-center gap-2.5 py-1 text-xs text-slate-500 dark:text-slate-400">
                               <Loader2 className="w-4 h-4 animate-spin text-teal-600 dark:text-teal-400" />
@@ -2526,6 +2765,10 @@ export default function App() {
               options={generationOptions}
               onChangeOptions={setGenerationOptions}
               attachments={attachments}
+              availableChats={mentionableChats}
+              referencedChats={referencedChats}
+              onAddReferencedChat={handleAddReferencedChat}
+              onRemoveReferencedChat={handleRemoveReferencedChat}
               isProcessingFiles={isProcessingFiles}
               isGenerating={isGenerating}
               onAttachFiles={handleAttachFiles}
